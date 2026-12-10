@@ -60,6 +60,7 @@ final class RPCHistoryTests: XCTestCase {
         XCTAssertThrowsError(try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)) { error in
             XCTAssertEqual(RPCHistory.HistoryError.requestDuplicateNotAllowed, error as? RPCHistory.HistoryError)
         }
+        XCTAssertTrue(sut.wasResolved(recordId: request.id!))
     }
 
     func testResolvedRequestIsStillADuplicateAfterARestart() throws {
@@ -76,6 +77,43 @@ final class RPCHistoryTests: XCTestCase {
         XCTAssertThrowsError(try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)) { error in
             XCTAssertEqual(RPCHistory.HistoryError.requestDuplicateNotAllowed, error as? RPCHistory.HistoryError)
         }
+        XCTAssertTrue(sut.wasResolved(recordId: request.id!))
+    }
+
+    func testResolvedRecordsAreHiddenFromReads() throws {
+        let topic = String.randomTopic()
+        let resolved = RPCRequest.stub()
+        let pending = RPCRequest.stub()
+        try sut.set(resolved, forTopic: topic, emmitedBy: .remote, transportType: .relay)
+        try sut.set(pending, forTopic: topic, emmitedBy: .remote, transportType: .relay)
+        try sut.resolve(RPCResponse(matchingRequest: resolved, result: true))
+
+        XCTAssertNil(sut.get(recordId: resolved.id!))
+        XCTAssertEqual(sut.getPending().map(\.id), [pending.id!])
+        XCTAssertEqual(sut.getAllWithIDs(of: [String: String].self).map(\.id), [pending.id!])
+    }
+
+    func testDeleteTopicRemovesResolvedRecords() throws {
+        let request = RPCRequest.stub()
+        let topic = String.randomTopic()
+        try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)
+        try sut.resolve(RPCResponse(matchingRequest: request, result: true))
+        sut.deleteAll(forTopic: topic)
+        XCTAssertFalse(sut.wasResolved(recordId: request.id!))
+    }
+
+    /// The relay client's history resolves an acknowledgement for every message, so it keeps only
+    /// the most recent resolved ids, in memory.
+    func testResolvedIdsAreBounded() throws {
+        sut = RPCHistory(keyValueStore: CodableStore<RPCHistory.Record>(defaults: RuntimeKeyValueStorage(), identifier: ""), keepsResolvedRecords: false, resolvedIdsLimit: 2)
+        let requests = (1...3).map { _ in RPCRequest.stub() }
+        for request in requests {
+            try sut.set(request, forTopic: String.randomTopic(), emmitedBy: .remote, transportType: .relay)
+            try sut.resolve(RPCResponse(matchingRequest: request, result: true))
+        }
+        XCTAssertFalse(sut.wasResolved(recordId: requests[0].id!))
+        XCTAssertTrue(sut.wasResolved(recordId: requests[1].id!))
+        XCTAssertTrue(sut.wasResolved(recordId: requests[2].id!))
     }
 
     func testConcurrentSetOfSameRequestAcceptsOnlyOne() {
@@ -134,7 +172,7 @@ final class RPCHistoryTests: XCTestCase {
     }
 
     func testResolveDuplicateResponse() throws {
-        let expectedError = RPCHistory.HistoryError.requestMatchingResponseNotFound
+        let expectedError = RPCHistory.HistoryError.responseDuplicateNotAllowed
 
         let request = RPCRequest.stub()
         let responseA = RPCResponse(matchingRequest: request, result: true)
