@@ -12,6 +12,7 @@ final class SessionEngineTests: XCTestCase {
     var verifyContextStore: CodableStore<VerifyContext>!
     var verifyClient: SessionEngineVerifyClientMock!
     var kms: KeyManagementServiceMock!
+    var sessionRequestsProvider: SessionRequestsProvider!
     var rpcHistory: RPCHistory!
     var engine: SessionEngine!
     var publishers = Set<AnyCancellable>()
@@ -33,6 +34,7 @@ final class SessionEngineTests: XCTestCase {
         )
         verifyClient = SessionEngineVerifyClientMock()
         kms = KeyManagementServiceMock()
+        sessionRequestsProvider = SessionRequestsProvider(historyService: historyService)
         engine = SessionEngine(
             networkingInteractor: networkingInteractor,
             historyService: historyService,
@@ -41,8 +43,7 @@ final class SessionEngineTests: XCTestCase {
             kms: kms,
             sessionStore: sessionStorage,
             logger: ConsoleLoggerMock(),
-            sessionRequestsProvider: SessionRequestsProvider(
-                historyService: historyService),
+            sessionRequestsProvider: sessionRequestsProvider,
             invalidRequestsSanitiser: InvalidRequestsSanitiser(historyService: historyService, history: rpcHistory)
         )
     }
@@ -192,14 +193,58 @@ final class SessionEngineTests: XCTestCase {
         XCTAssertFalse(kms.hasPrivateKey(for: selfPublicKey))
         XCTAssertFalse(kms.hasAgreementSecret(for: topic))
     }
+
+    func testHoldsASessionRequestBackUntilItsVerifyContextResolves() throws {
+        sessionStorage.setSession(WCSession.stub(
+            topic: "topic",
+            namespaces: SessionNamespace.stubDictionary()
+        ))
+        let resolvedContext = VerifyContext(origin: "resolved.example.com", validation: .scam)
+        verifyClient.contextToReturn = resolvedContext
+
+        let verifyStarted = expectation(description: "Verify started")
+        let (gate, openGate) = AsyncStream<Void>.makeStream()
+        verifyClient.onVerify = { verifyStarted.fulfill() }
+        verifyClient.verifyGate = {
+            for await _ in gate { return }
+        }
+
+        var emitted: [(request: Request, context: VerifyContext?)] = []
+        let requestEmitted = expectation(description: "Request emitted once its verify context is stored")
+        requestEmitted.assertForOverFulfill = false
+        engine.sessionRequestPublisher
+            .sink { emitted.append($0); requestEmitted.fulfill() }
+            .store(in: &publishers)
+
+        let request = RPCRequest.stubRequest(
+            method: "method",
+            chainId: Blockchain("eip155:1")!,
+            expiry: UInt64(Date().timeIntervalSince1970) + 1000
+        )
+        try rpcHistory.set(request, forTopic: "topic", emmitedBy: .remote, transportType: .relay)
+        networkingInteractor.requestPublisherSubject.send(("topic", request, Data(), Date(), "", "", nil))
+        wait(for: [verifyStarted], timeout: 2.0)
+
+        // What emits a pending request without an arrival: an answer to the previous request, or launch.
+        sessionRequestsProvider.emitRequestIfPending()
+        XCTAssertTrue(emitted.isEmpty)
+
+        openGate.yield()
+        wait(for: [requestEmitted], timeout: 2.0)
+
+        XCTAssertEqual(emitted.first?.request.id, request.id)
+        XCTAssertEqual(emitted.first?.context, resolvedContext)
+    }
 }
 
 final class SessionEngineVerifyClientMock: VerifyClientProtocol {
     var contextToReturn = VerifyContext(origin: "resolved.example.com", validation: .scam)
     var onVerify: (() -> Void)?
+    var verifyGate: (() async -> Void)?
 
     func verify(_: VerificationType) async throws -> VerifyResponse {
         onVerify?()
+        await verifyGate?()
         return VerifyResponse(origin: contextToReturn.origin, isScam: true, isVerified: false)
     }
 

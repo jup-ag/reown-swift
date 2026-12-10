@@ -105,7 +105,9 @@ private extension SessionEngine {
 
         networkingInteractor.requestSubscription(on: SessionRequestProtocolMethod())
             .sink { [unowned self] (payload: RequestSubscriptionPayload<SessionType.RequestParams>) in
+                sessionRequestsProvider.holdUntilVerified(payload.id)
                 Task(priority: .high) {
+                    defer { sessionRequestsProvider.releaseVerificationHold(payload.id) }
                     await onSessionRequest(payload: payload)
                 }
             }.store(in: &publishers)
@@ -221,6 +223,7 @@ private extension SessionEngine {
         // result reflects the current state of the dapp for every request.
         let verifyContext = await resolveVerifyContext(payload: payload, domain: session.peerParticipant.metadata.url)
         verifyContextStore.set(verifyContext, forKey: request.id.string)
+        sessionRequestsProvider.releaseVerificationHold(request.id)
         sessionRequestsProvider.emitRequestIfPending()
     }
 
