@@ -40,17 +40,19 @@ class SessionResponder {
                 )
             } catch RelayError.requestTimeout {
                 // The error went out: settle the request, as after a timed-out answer below.
-                settleAnsweredRequest(requestId)
+                let reason = SignReasonCode.sessionRequestExpired
+                settleAnsweredRequest(RPCResponse(id: requestId, error: JSONRPCError(code: reason.code, message: reason.message)))
                 throw RelayError.requestTimeout
             }
             verifyContextStore.delete(forKey: requestId.string)
             throw Errors.sessionRequestExpired
         }
 
+        let answer = RPCResponse(id: requestId, outcome: response)
         do {
             try await networkingInteractor.respond(
                 topic: topic,
-                response: RPCResponse(id: requestId, outcome: response),
+                response: answer,
                 protocolMethod: protocolMethod
             )
         } catch RelayError.requestTimeout {
@@ -58,7 +60,7 @@ class SessionResponder {
             // wallet can't answer again. respond resolves the record only once the relay acknowledges,
             // so settle the request here, or it stays pending and holds back every request queued
             // behind it. Then show the next one, as after an acknowledged answer, and report the timeout.
-            settleAnsweredRequest(requestId)
+            settleAnsweredRequest(answer)
             sessionRequestsProvider.emitRequestIfPendingAfterDelay()
             throw RelayError.requestTimeout
         }
@@ -66,13 +68,16 @@ class SessionResponder {
         sessionRequestsProvider.emitRequestIfPendingAfterDelay()
     }
 
-    /// Settles a session request whose answer may have reached the dapp: deletes its record, as
-    /// respond's resolve does once the relay acknowledges, and its verify context. Only session
-    /// requests queue behind one another, so only they are settled when an acknowledgement times
-    /// out: any other request keeps its record and can be answered again.
-    private func settleAnsweredRequest(_ requestId: RPCID) {
-        historyService.removeAnsweredRequest(id: requestId)
-        verifyContextStore.delete(forKey: requestId.string)
+    /// Settles a session request whose answer may have reached the dapp: records the answer, as
+    /// respond's resolve does once the relay acknowledges, so a re-delivery of the request is a
+    /// duplicate, and deletes its verify context. Only session requests queue behind one another,
+    /// so only they are settled when an acknowledgement times out: any other request stays pending
+    /// and can be answered again.
+    private func settleAnsweredRequest(_ answer: RPCResponse) {
+        historyService.settleAnsweredRequest(answer)
+        if let requestId = answer.id {
+            verifyContextStore.delete(forKey: requestId.string)
+        }
     }
 
     private func sessionRequestNotExpired(requestId: RPCID) -> Bool {

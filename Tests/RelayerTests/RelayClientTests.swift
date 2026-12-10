@@ -119,4 +119,35 @@ final class RelayClientTests: XCTestCase {
             XCTFail("the relay acknowledged the publish, but it threw \(error)")
         }
     }
+
+    /// The relay can answer a subscribe before `protectedSend` returns. An answer nobody listens for
+    /// yet is dropped, so the topic was never tracked: it was not resubscribed after a reconnect and
+    /// could not be unsubscribed. Based on upstream fe83ffc7.
+    func testASubscribeTheRelayAnswersBeforeItsSendReturnsIsTracked() async throws {
+        dispatcher.acknowledgesInSend = false
+        dispatcher.onSend = { [unowned self] message in
+            guard let request = try? JSONDecoder().decode(RPCRequest.self, from: Data(message.utf8)) else { return }
+            let ids = (try? request.params?.get(BatchSubscribe.Params.self))?.topics.map { "sub-\($0)" }
+            let result = ids.map { AnyCodable($0) } ?? AnyCodable("sub-single")
+            self.dispatcher.onMessage?(try! RPCResponse(matchingRequest: request, result: result).asJSONEncodedString())
+        }
+
+        try await sut.subscribe(topic: "single")
+        try await sut.batchSubscribe(topics: ["a", "b"])
+
+        XCTAssertEqual(subscriptionsTracker.getSubscription(for: "single"), "sub-single")
+        XCTAssertEqual(subscriptionsTracker.getSubscription(for: "a"), "sub-a")
+        XCTAssertEqual(subscriptionsTracker.getSubscription(for: "b"), "sub-b")
+    }
+
+    /// The usual order: the relay answers once the send has returned.
+    func testASubscribeTheRelayAnswersAfterItsSendReturnsIsTracked() async throws {
+        dispatcher.acknowledgesInSend = false
+
+        try await sut.subscribe(topic: "single")
+        let request = dispatcher.getLastRequestSent()
+        dispatcher.onMessage?(try RPCResponse(matchingRequest: request, result: AnyCodable("sub-single")).asJSONEncodedString())
+
+        XCTAssertEqual(subscriptionsTracker.getSubscription(for: "single"), "sub-single")
+    }
 }

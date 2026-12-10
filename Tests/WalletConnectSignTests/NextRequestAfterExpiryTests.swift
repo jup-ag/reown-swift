@@ -126,6 +126,29 @@ final class NextRequestAfterExpiryTests: XCTestCase {
         }
     }
 
+    /// The dapp may have an answer whose acknowledgement timed out, so the relay re-delivering the
+    /// request must not show it again: the wallet would answer, and maybe sign, a second time.
+    func testAnAnswerWhoseAcknowledgementTimesOutIsADuplicateWhenRedelivered() async throws {
+        for (label, expiresWhileShown) in [("the answer to request 1", false), ("the expired error for request 1", true)] {
+            let queue = try Queue([.session(1, expired: false), .session(2, expired: false)])
+            let responder = queue.makeResponder(networking: queue.makeNetworkingWhoseRelayNeverAcknowledges())
+            queue.show()
+            if expiresWhileShown {
+                try queue.expire(1)
+            }
+            do {
+                try await responder.respondSessionRequest(topic: Queue.topic, requestId: RPCID(1), response: .response(AnyCodable("signature")))
+                XCTFail("\(label): an answer whose acknowledgement times out throws")
+            } catch RelayError.requestTimeout {
+            } catch {
+                XCTFail("\(label) failed with \(error), not the relay's timeout")
+            }
+
+            XCTAssertThrowsError(try queue.store(.session(1, expired: false)), "\(label): a re-delivered request 1 is a duplicate")
+            XCTAssertEqual(queue.pendingIds(), [RPCID(2)], label)
+        }
+    }
+
     func testAnsweringAnExpiredRequestShowsTheNextEvenIfTheErrorFailsToSend() async throws {
         let queue = try Queue([.session(1, expired: false), .session(2, expired: false)])
         let responder = queue.makeResponder(networking: OfflineNetworking())

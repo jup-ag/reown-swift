@@ -38,10 +38,11 @@ final class HistoryService: HistoryServiceProtocol {
         }
     }
 
-    /// Deletes the record of a request the wallet answered, as `RPCHistory.resolve` does once the
-    /// relay acknowledges the answer.
-    func removeAnsweredRequest(id: RPCID) {
-        history.delete(id: id)
+    /// Records the wallet's answer to a request, as `RPCHistory.resolve` does once the relay
+    /// acknowledges it: the request is no longer pending, and a re-delivery of it is a duplicate.
+    /// A request that is not pending any more needs nothing.
+    func settleAnsweredRequest(_ response: RPCResponse) {
+        _ = try? history.resolve(response)
     }
 
     func getPendingRequests() -> [(request: Request, context: VerifyContext?)] {

@@ -15,12 +15,19 @@ class BackgroundTaskRegistrar: BackgroundTaskRegistering {
     func register(name: String, completion: @escaping () -> Void) {
 #if os(iOS)
         invalidateIfNeeded()
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: name) { [unowned self] in
+        // iOS can fire the expiration handler after the registrar is freed: `unowned` crashed
+        // there (upstream f6f633ec). deinit ends the task, so a freed registrar leaves none running.
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            guard let self else { return }
             UIApplication.shared.endBackgroundTask(backgroundTaskID)
             backgroundTaskID = .invalid
             completion()
         }
 #endif
+    }
+
+    deinit {
+        invalidateIfNeeded()
     }
 
     private func invalidateIfNeeded() {

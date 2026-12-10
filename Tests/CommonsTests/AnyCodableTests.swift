@@ -242,6 +242,24 @@ final class AnyCodableTests: XCTestCase {
         XCTAssertNoThrow(try array[5].get([String: String].self))
     }
 
+    // Upstream fd153019. JSONSerialization hands back booleans as NSNumber, and `as? Int` matched
+    // them first, so `true` went out as `1`. Compares the encoded bytes: casting back `as? Bool`
+    // also accepts 0 and 1, so it can't tell `false` from `0`.
+    func testBooleansAndIntegersKeepTheirJSONTypes() throws {
+        let json = """
+        {"visible":false,"count":0,"enabled":true,"value":1}
+        """.data(using: .utf8)!
+        let expected = #"{"count":0,"enabled":true,"value":1,"visible":false}"#
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+
+        let decoded = try JSONDecoder().decode(AnyCodable.self, from: json)
+        let fromFoundation = AnyCodable(any: try JSONSerialization.jsonObject(with: json))
+
+        XCTAssertEqual(String(data: try encoder.encode(decoded), encoding: .utf8), expected, "decoded")
+        XCTAssertEqual(String(data: try encoder.encode(fromFoundation), encoding: .utf8), expected, "JSONSerialization")
+    }
+
     func testDecodeFail() {
         let data = SampleStruct.invalidJSONData
         XCTAssertThrowsError(try JSONDecoder().decode(AnyCodable.self, from: data)) { error in

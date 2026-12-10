@@ -161,8 +161,7 @@ public final class RelayClient {
         let request = rpc
             .asRPCRequest()
         let message = try! request.asJSONEncodedString()
-        try await dispatcher.protectedSend(message)
-        observeSubscription(requestId: request.id!, topics: [topic])
+        try await sendSubscribe(message, requestId: request.id!, topics: [topic])
     }
 
     public func batchSubscribe(topics: [String]) async throws {
@@ -172,8 +171,21 @@ public final class RelayClient {
         let request = rpc
             .asRPCRequest()
         let message = try! request.asJSONEncodedString()
-        try await dispatcher.protectedSend(message)
-        observeSubscription(requestId: request.id!, topics: topics)
+        try await sendSubscribe(message, requestId: request.id!, topics: topics)
+    }
+
+    /// Observes the relay's answer before the message goes out (upstream fe83ffc7): the relay can
+    /// answer before protectedSend returns, and subscriptionResponsePublisher drops what nobody
+    /// listens for. A missed answer left the topic untracked, so it was not resubscribed after a
+    /// reconnect and could not be unsubscribed.
+    private func sendSubscribe(_ message: String, requestId: RPCID, topics: [String]) async throws {
+        let observation = observeSubscription(requestId: requestId, topics: topics)
+        do {
+            try await dispatcher.protectedSend(message)
+        } catch {
+            observation.cancel()
+            throw error
+        }
     }
 
     public func unsubscribe(topic: String) async throws {
@@ -220,7 +232,10 @@ public final class RelayClient {
     }
 
 
-    private func observeSubscription(requestId: RPCID, topics: [String]) {
+    /// Tracks the topics once the relay answers. The observation keeps itself alive until then;
+    /// cancel the returned handle to stop waiting.
+    @discardableResult
+    private func observeSubscription(requestId: RPCID, topics: [String]) -> AnyCancellable {
         var cancellable: AnyCancellable?
         cancellable = subscriptionResponsePublisher
             .filter { $0.0 == requestId }
@@ -235,6 +250,7 @@ public final class RelayClient {
                     subscriptionsTracker.setSubscription(for: topics[i], id: subscriptionIds[i])
                 }
             }
+        return cancellable!
     }
 
     public func getClientId() throws -> String {
