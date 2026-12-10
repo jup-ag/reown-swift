@@ -9,6 +9,8 @@ final class KeyManagementServiceMock: KeyManagementServiceProtocol {
     private(set) var publicKeys: [String: AgreementPublicKey] = [:]
     private(set) var topics: [String: String] = [:]
 
+    var onDeleteAgreementSecret: ((String) -> Void)?
+
     func getSymmetricKeyRepresentable(for topic: String) -> Data? {
         if let key = getAgreementSecret(for: topic)?.sharedKey {
             return key.rawRepresentation
@@ -90,6 +92,7 @@ final class KeyManagementServiceMock: KeyManagementServiceProtocol {
 
     func deleteAgreementSecret(for topic: String) {
         agreementKeys[topic] = nil
+        onDeleteAgreementSecret?(topic)
     }
 
     func deleteAll() throws {

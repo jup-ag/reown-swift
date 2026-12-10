@@ -173,13 +173,21 @@ private extension SessionEngine {
     func onSessionDelete(payload: RequestSubscriptionPayload<SessionType.DeleteParams>) {
         let protocolMethod = SessionDeleteProtocolMethod()
         let topic = payload.topic
-        guard sessionStore.hasSession(forTopic: topic) else {
+        guard let session = sessionStore.getSession(forTopic: topic) else {
             return respondError(payload: payload, reason: .noSessionForTopic, protocolMethod: protocolMethod)
         }
         sessionStore.delete(topic: topic)
         networkingInteractor.unsubscribe(topic: topic)
         Task(priority: .high) {
-            try await networkingInteractor.respondSuccess(topic: payload.topic, requestId: payload.id, protocolMethod: protocolMethod)
+            do {
+                try await networkingInteractor.respondSuccess(topic: payload.topic, requestId: payload.id, protocolMethod: protocolMethod)
+            } catch {
+                logger.error("Respond Success to session delete failed with: \(error.localizedDescription)")
+            }
+            // The response is sealed with this topic's key, so the keys go only once it is sent.
+            kms.deleteSymmetricKey(for: topic)
+            kms.deletePrivateKey(for: session.selfParticipant.publicKey)
+            kms.deleteAgreementSecret(for: topic)
         }
         onSessionDelete?(topic, payload.request)
     }

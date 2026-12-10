@@ -11,6 +11,7 @@ final class SessionEngineTests: XCTestCase {
     var sessionStorage: WCSessionStorageMock!
     var verifyContextStore: CodableStore<VerifyContext>!
     var verifyClient: SessionEngineVerifyClientMock!
+    var kms: KeyManagementServiceMock!
     var rpcHistory: RPCHistory!
     var engine: SessionEngine!
     var publishers = Set<AnyCancellable>()
@@ -31,12 +32,13 @@ final class SessionEngineTests: XCTestCase {
             verifyContextStore: verifyContextStore
         )
         verifyClient = SessionEngineVerifyClientMock()
+        kms = KeyManagementServiceMock()
         engine = SessionEngine(
             networkingInteractor: networkingInteractor,
             historyService: historyService,
             verifyContextStore: verifyContextStore,
             verifyClient: verifyClient,
-            kms: KeyManagementServiceMock(),
+            kms: kms,
             sessionStore: sessionStorage,
             logger: ConsoleLoggerMock(),
             sessionRequestsProvider: SessionRequestsProvider(
@@ -154,6 +156,41 @@ final class SessionEngineTests: XCTestCase {
 
         XCTAssertTrue(verifyWasCalled)
         XCTAssertEqual(storedContext, resolvedContext)
+    }
+
+    func testDeletesSessionKeysAfterRespondingToPeerDelete() throws {
+        let expectation = expectation(description: "Session keys are deleted once the delete response is sent")
+        let topic = "topic"
+        let selfPrivateKey = AgreementPrivateKey()
+        let selfPublicKey = selfPrivateKey.publicKey.hexRepresentation
+        try kms.setPrivateKey(selfPrivateKey)
+        try kms.setSymmetricKey(SymmetricKey(), for: topic)
+        kms.setAgreementSecret(AgreementKeys.stub(), topic: topic)
+        sessionStorage.setSession(WCSession.stub(
+            topic: topic,
+            selfPublicKey: selfPublicKey,
+            namespaces: SessionNamespace.stubDictionary()
+        ))
+
+        // The agreement secret is the last key deleted, so its deletion marks the end of the cleanup.
+        var respondedBeforeDeletingKeys = false
+        kms.onDeleteAgreementSecret = { [networkingInteractor] _ in
+            respondedBeforeDeletingKeys = networkingInteractor?.didRespondSuccess ?? false
+            expectation.fulfill()
+        }
+
+        let request = RPCRequest(
+            method: SessionDeleteProtocolMethod().method,
+            params: SessionType.DeleteParams(code: 6000, message: "User disconnected")
+        )
+        networkingInteractor.requestPublisherSubject.send((topic, request, Data(), Date(), nil, "", nil))
+
+        wait(for: [expectation], timeout: 2.0)
+
+        XCTAssertTrue(respondedBeforeDeletingKeys)
+        XCTAssertFalse(kms.hasSymmetricKey(for: topic))
+        XCTAssertFalse(kms.hasPrivateKey(for: selfPublicKey))
+        XCTAssertFalse(kms.hasAgreementSecret(for: topic))
     }
 }
 
