@@ -120,6 +120,36 @@ final class ApproveEngineTests: XCTestCase {
         XCTAssertNotNil(history.get(recordId: RPCID("id")), "the proposal is still there to answer")
     }
 
+    // Upstream 419be353: a re-delivered wc_sessionPropose that the wallet already approved must not
+    // be stored or shown again, or the user could approve it twice.
+    func testRedeliveredProposalAfterApprovalIsIgnored() async throws {
+        let topicA = String.generateTopic()
+        let pairing = WCPairing.stub(expiryDate: Date(timeIntervalSinceNow: 10000), topic: topicA)
+        pairingStorageMock.setPairing(pairing)
+        let proposerPubKey = AgreementPrivateKey().publicKey.hexRepresentation
+        let proposal = SessionProposal.stub(proposerPubKey: proposerPubKey)
+        let payload = RequestSubscriptionPayload(id: RPCID("id"), topic: topicA, request: proposal, decryptedPayload: Data(), publishedAt: Date(), derivedTopic: nil, encryptedMessage: "", attestation: nil)
+
+        let firstProposal = expectation(description: "Wallet receives the proposal")
+        engine.onSessionProposal = { _, _ in firstProposal.fulfill() }
+        pairingRegisterer.subject.send(payload)
+        await fulfillment(of: [firstProposal], timeout: 5)
+        _ = try await engine.approveProposal(proposerPubKey: proposerPubKey, validating: SessionNamespace.stubDictionary())
+
+        // The relay delivers the same wc_sessionPropose again. The engine stores a proposal
+        // synchronously on delivery, so the store shows the outcome without waiting.
+        pairingRegisterer.subject.send(payload)
+
+        XCTAssertNil(try proposalPayloadsStore.get(key: proposerPubKey), "An already approved proposal must not be stored again")
+        do {
+            _ = try await engine.approveProposal(proposerPubKey: proposerPubKey, validating: SessionNamespace.stubDictionary())
+            XCTFail("Approving the same proposal twice must fail")
+        } catch {
+            XCTAssertEqual(error as? ApproveEngine.Errors, .proposalNotFound)
+        }
+        XCTAssertEqual(sessionStorageMock.getAll().count, 1)
+    }
+
     func testReceiveProposal() {
         let pairing = WCPairing.stub()
         let topicA = pairing.topic

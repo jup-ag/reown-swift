@@ -49,6 +49,47 @@ final class RPCHistoryTests: XCTestCase {
         }
     }
 
+    // Upstream 419be353 and fc6c5257: the relay can deliver a request more than once. A request
+    // that was already answered must still be rejected, or the wallet handles it a second time.
+    func testSetResolvedRequestAgainThrows() throws {
+        let request = RPCRequest.stub()
+        let topic = String.randomTopic()
+        try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)
+        try sut.resolve(RPCResponse(matchingRequest: request, result: true))
+
+        XCTAssertThrowsError(try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)) { error in
+            XCTAssertEqual(RPCHistory.HistoryError.requestDuplicateNotAllowed, error as? RPCHistory.HistoryError)
+        }
+    }
+
+    func testResolvedRequestIsStillADuplicateAfterARestart() throws {
+        let defaults = RuntimeKeyValueStorage()
+        sut = RPCHistory(keyValueStore: CodableStore<RPCHistory.Record>(defaults: defaults, identifier: "history"))
+        let request = RPCRequest.stub()
+        let topic = String.randomTopic()
+        try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)
+        try sut.resolve(RPCResponse(matchingRequest: request, result: true))
+
+        // A new instance over the same storage, as after an app restart.
+        sut = RPCHistory(keyValueStore: CodableStore<RPCHistory.Record>(defaults: defaults, identifier: "history"))
+
+        XCTAssertThrowsError(try sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)) { error in
+            XCTAssertEqual(RPCHistory.HistoryError.requestDuplicateNotAllowed, error as? RPCHistory.HistoryError)
+        }
+    }
+
+    func testConcurrentSetOfSameRequestAcceptsOnlyOne() {
+        let request = RPCRequest.stub()
+        let topic = String.randomTopic()
+        let accepted = Atomic(0)
+        DispatchQueue.concurrentPerform(iterations: 50) { _ in
+            if (try? sut.set(request, forTopic: topic, emmitedBy: .remote, transportType: .relay)) != nil {
+                accepted.increment()
+            }
+        }
+        XCTAssertEqual(accepted.value, 1)
+    }
+
     // MARK: Error Cases Tests
 
     func testSetUnidentifiedRequest() {
@@ -128,4 +169,12 @@ final class RPCHistoryTests: XCTestCase {
     struct TestTimeProvider: TimeProvider {
         var currentDate: Date
     }
+}
+
+private final class Atomic {
+    private let lock = NSLock()
+    private var _value: Int
+    init(_ value: Int) { _value = value }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return _value }
+    func increment() { lock.lock(); _value += 1; lock.unlock() }
 }
