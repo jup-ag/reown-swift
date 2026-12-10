@@ -4,6 +4,7 @@ import Combine
 final class SessionEngine {
     enum Errors: Error {
         case sessionRequestExpired
+        case verifyTimedOut
     }
 
     var onSessionsUpdate: (([Session]) -> Void)?
@@ -26,6 +27,7 @@ final class SessionEngine {
     private let logger: ConsoleLogging
     private let sessionRequestsProvider: SessionRequestsProvider
     private let invalidRequestsSanitiser: InvalidRequestsSanitiser
+    private let verifyTimeout: TimeInterval
 
     init(
         networkingInteractor: NetworkInteracting,
@@ -36,7 +38,8 @@ final class SessionEngine {
         sessionStore: WCSessionStorage,
         logger: ConsoleLogging,
         sessionRequestsProvider: SessionRequestsProvider,
-        invalidRequestsSanitiser: InvalidRequestsSanitiser
+        invalidRequestsSanitiser: InvalidRequestsSanitiser,
+        verifyTimeout: TimeInterval = 5
     ) {
         self.networkingInteractor = networkingInteractor
         self.historyService = historyService
@@ -47,6 +50,7 @@ final class SessionEngine {
         self.logger = logger
         self.sessionRequestsProvider = sessionRequestsProvider
         self.invalidRequestsSanitiser = invalidRequestsSanitiser
+        self.verifyTimeout = verifyTimeout
 
         subscribeActiveSessions()
         setupRequestSubscriptions()
@@ -107,8 +111,14 @@ private extension SessionEngine {
             .sink { [unowned self] (payload: RequestSubscriptionPayload<SessionType.RequestParams>) in
                 sessionRequestsProvider.holdUntilVerified(payload.id)
                 Task(priority: .high) {
-                    defer { sessionRequestsProvider.releaseVerificationHold(payload.id) }
-                    await onSessionRequest(payload: payload)
+                    let isPending = await onSessionRequest(payload: payload)
+                    sessionRequestsProvider.releaseVerificationHold(payload.id)
+                    // A rejected request may have held back one that arrived after it.
+                    if isPending {
+                        sessionRequestsProvider.emitRequestIfPending()
+                    } else {
+                        sessionRequestsProvider.emitRequestIfPendingAfterDelay()
+                    }
                 }
             }.store(in: &publishers)
 
@@ -194,7 +204,8 @@ private extension SessionEngine {
         onSessionDelete?(topic, payload.request)
     }
 
-    func onSessionRequest(payload: RequestSubscriptionPayload<SessionType.RequestParams>) async {
+    /// Returns whether the request is pending for the wallet, with its verify context stored.
+    func onSessionRequest(payload: RequestSubscriptionPayload<SessionType.RequestParams>) async -> Bool {
         logger.debug("Received session request")
         let protocolMethod = SessionRequestProtocolMethod()
         let topic = payload.topic
@@ -207,35 +218,52 @@ private extension SessionEngine {
             expiryTimestamp: payload.request.request.expiryTimestamp
         )
         guard let session = sessionStore.getSession(forTopic: topic) else {
-            return respondError(payload: payload, reason: .noSessionForTopic, protocolMethod: protocolMethod)
+            respondError(payload: payload, reason: .noSessionForTopic, protocolMethod: protocolMethod)
+            return false
         }
         guard session.hasNamespace(for: request.chainId) else {
-            return respondError(payload: payload, reason: .unauthorizedChain, protocolMethod: protocolMethod)
+            respondError(payload: payload, reason: .unauthorizedChain, protocolMethod: protocolMethod)
+            return false
         }
         guard session.hasPermission(forMethod: request.method, onChain: request.chainId) else {
-            return respondError(payload: payload, reason: .unauthorizedMethod(request.method), protocolMethod: protocolMethod)
+            respondError(payload: payload, reason: .unauthorizedMethod(request.method), protocolMethod: protocolMethod)
+            return false
         }
         guard !request.isExpired() else {
-            return respondError(payload: payload, reason: .sessionRequestExpired, protocolMethod: protocolMethod)
+            respondError(payload: payload, reason: .sessionRequestExpired, protocolMethod: protocolMethod)
+            return false
         }
         // Resolve the verify context from this request's own attestation rather
         // than reusing the one captured at session proposal, so the verification
         // result reflects the current state of the dapp for every request.
         let verifyContext = await resolveVerifyContext(payload: payload, domain: session.peerParticipant.metadata.url)
+        guard sessionStore.hasSession(forTopic: topic) else {
+            respondError(payload: payload, reason: .noSessionForTopic, protocolMethod: protocolMethod)
+            return false
+        }
         verifyContextStore.set(verifyContext, forKey: request.id.string)
-        sessionRequestsProvider.releaseVerificationHold(request.id)
-        sessionRequestsProvider.emitRequestIfPending()
+        return true
     }
 
     private func resolveVerifyContext(payload: RequestSubscriptionPayload<SessionType.RequestParams>, domain: String) async -> VerifyContext {
+        let verificationType: VerificationType
+        if let attestation = payload.attestation,
+           let messageId = payload.encryptedMessage.data(using: .utf8)?.sha256().toHexString() {
+            verificationType = .v2(attestationJWT: attestation, messageId: messageId)
+        } else {
+            verificationType = .v1(assertionId: payload.decryptedPayload.sha256().toHexString())
+        }
         do {
-            let response: VerifyResponse
-            if let attestation = payload.attestation,
-               let messageId = payload.encryptedMessage.data(using: .utf8)?.sha256().toHexString() {
-                response = try await verifyClient.verify(.v2(attestationJWT: attestation, messageId: messageId))
-            } else {
-                let assertionId = payload.decryptedPayload.sha256().toHexString()
-                response = try await verifyClient.verify(.v1(assertionId: assertionId))
+            // The request is held back until this returns, so a slow verify server must not stall it.
+            let response = try await withThrowingTaskGroup(of: VerifyResponse.self) { [verifyClient, verifyTimeout] group in
+                group.addTask { try await verifyClient.verify(verificationType) }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(verifyTimeout * 1_000_000_000))
+                    throw Errors.verifyTimedOut
+                }
+                defer { group.cancelAll() }
+                guard let response = try await group.next() else { throw Errors.verifyTimedOut }
+                return response
             }
             return verifyClient.createVerifyContext(
                 origin: response.origin,
@@ -276,6 +304,7 @@ extension SessionEngine.Errors: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .sessionRequestExpired:    return "Session request expired"
+        case .verifyTimedOut:           return "Verify timed out"
         }
     }
 }

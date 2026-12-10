@@ -13,6 +13,7 @@ final class SessionEngineTests: XCTestCase {
     var verifyClient: SessionEngineVerifyClientMock!
     var kms: KeyManagementServiceMock!
     var sessionRequestsProvider: SessionRequestsProvider!
+    var historyService: HistoryService!
     var rpcHistory: RPCHistory!
     var engine: SessionEngine!
     var publishers = Set<AnyCancellable>()
@@ -28,14 +29,18 @@ final class SessionEngineTests: XCTestCase {
             )
         )
         verifyContextStore = CodableStore<VerifyContext>(defaults: RuntimeKeyValueStorage(), identifier: "")
-        let historyService = HistoryService(
+        historyService = HistoryService(
             history: rpcHistory,
             verifyContextStore: verifyContextStore
         )
         verifyClient = SessionEngineVerifyClientMock()
         kms = KeyManagementServiceMock()
         sessionRequestsProvider = SessionRequestsProvider(historyService: historyService)
-        engine = SessionEngine(
+        engine = makeEngine()
+    }
+
+    private func makeEngine(verifyTimeout: TimeInterval = 5) -> SessionEngine {
+        SessionEngine(
             networkingInteractor: networkingInteractor,
             historyService: historyService,
             verifyContextStore: verifyContextStore,
@@ -44,7 +49,8 @@ final class SessionEngineTests: XCTestCase {
             sessionStore: sessionStorage,
             logger: ConsoleLoggerMock(),
             sessionRequestsProvider: sessionRequestsProvider,
-            invalidRequestsSanitiser: InvalidRequestsSanitiser(historyService: historyService, history: rpcHistory)
+            invalidRequestsSanitiser: InvalidRequestsSanitiser(historyService: historyService, history: rpcHistory),
+            verifyTimeout: verifyTimeout
         )
     }
 
@@ -134,9 +140,9 @@ final class SessionEngineTests: XCTestCase {
         )
         let requestId = request.id!.string
 
-        var verifyWasCalled = false
+        let verifyCalled = self.expectation(description: "Verify called")
         verifyClient.onVerify = {
-            verifyWasCalled = true
+            verifyCalled.fulfill()
         }
 
         networkingInteractor.requestPublisherSubject.send(("topic", request, Data(), Date(), "", "", nil))
@@ -153,9 +159,8 @@ final class SessionEngineTests: XCTestCase {
         }
         pollForStoredContext()
 
-        wait(for: [expectation], timeout: 2.0)
+        wait(for: [verifyCalled, expectation], timeout: 2.0)
 
-        XCTAssertTrue(verifyWasCalled)
         XCTAssertEqual(storedContext, resolvedContext)
     }
 
@@ -235,6 +240,76 @@ final class SessionEngineTests: XCTestCase {
         XCTAssertEqual(emitted.first?.request.id, request.id)
         XCTAssertEqual(emitted.first?.context, resolvedContext)
     }
+
+    func testEmitsASessionRequestAsUnknownWhenVerifyTimesOut() throws {
+        engine = makeEngine(verifyTimeout: 0.05)
+        sessionStorage.setSession(WCSession.stub(
+            topic: "topic",
+            namespaces: SessionNamespace.stubDictionary()
+        ))
+        let (gate, _) = AsyncStream<Void>.makeStream()
+        verifyClient.verifyGate = {
+            for await _ in gate { return }
+        }
+
+        var emitted: [(request: Request, context: VerifyContext?)] = []
+        let requestEmitted = expectation(description: "Request emitted once verify times out")
+        requestEmitted.assertForOverFulfill = false
+        engine.sessionRequestPublisher
+            .sink { emitted.append($0); requestEmitted.fulfill() }
+            .store(in: &publishers)
+
+        let request = RPCRequest.stubRequest(
+            method: "method",
+            chainId: Blockchain("eip155:1")!,
+            expiry: UInt64(Date().timeIntervalSince1970) + 1000
+        )
+        try rpcHistory.set(request, forTopic: "topic", emmitedBy: .remote, transportType: .relay)
+        networkingInteractor.requestPublisherSubject.send(("topic", request, Data(), Date(), "", "", nil))
+
+        wait(for: [requestEmitted], timeout: 2.0)
+
+        XCTAssertEqual(emitted.first?.request.id, request.id)
+        XCTAssertEqual(emitted.first?.context, VerifyContext(origin: nil, validation: .unknown))
+    }
+
+    func testDoesNotEmitASessionRequestWhoseSessionWasDeletedDuringVerify() throws {
+        sessionStorage.setSession(WCSession.stub(
+            topic: "topic",
+            namespaces: SessionNamespace.stubDictionary()
+        ))
+        let verifyStarted = expectation(description: "Verify started")
+        let (gate, openGate) = AsyncStream<Void>.makeStream()
+        verifyClient.onVerify = { verifyStarted.fulfill() }
+        verifyClient.verifyGate = {
+            for await _ in gate { return }
+        }
+        let rejected = expectation(description: "Request rejected for its deleted session")
+        networkingInteractor.onRespondError = { code in
+            XCTAssertEqual(code, SignReasonCode.noSessionForTopic.code)
+            rejected.fulfill()
+        }
+
+        var emitted: [(request: Request, context: VerifyContext?)] = []
+        engine.sessionRequestPublisher
+            .sink { emitted.append($0) }
+            .store(in: &publishers)
+
+        let request = RPCRequest.stubRequest(
+            method: "method",
+            chainId: Blockchain("eip155:1")!,
+            expiry: UInt64(Date().timeIntervalSince1970) + 1000
+        )
+        networkingInteractor.requestPublisherSubject.send(("topic", request, Data(), Date(), "", "", nil))
+        wait(for: [verifyStarted], timeout: 2.0)
+
+        sessionStorage.delete(topic: "topic")
+        openGate.yield()
+        wait(for: [rejected], timeout: 2.0)
+
+        XCTAssertNil(try verifyContextStore.get(key: request.id!.string))
+        XCTAssertTrue(emitted.isEmpty)
+    }
 }
 
 final class SessionEngineVerifyClientMock: VerifyClientProtocol {
@@ -248,7 +323,10 @@ final class SessionEngineVerifyClientMock: VerifyClientProtocol {
         return VerifyResponse(origin: contextToReturn.origin, isScam: true, isVerified: false)
     }
 
-    func createVerifyContext(origin _: String?, domain _: String, isScam _: Bool?, isVerified _: Bool?) -> VerifyContext {
+    func createVerifyContext(origin: String?, domain _: String, isScam: Bool?, isVerified: Bool?) -> VerifyContext {
+        if origin == nil, isScam == nil, isVerified == nil {
+            return VerifyContext(origin: nil, validation: .unknown)
+        }
         return contextToReturn
     }
 
