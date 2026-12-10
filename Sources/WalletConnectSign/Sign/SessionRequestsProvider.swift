@@ -8,11 +8,12 @@ class SessionRequestsProvider {
     private let schedule: Schedule
     private let currentDate: () -> Date
     private var sessionRequestPublisherSubject = PassthroughSubject<(request: Request, context: VerifyContext?), Never>()
-    /// Guards `lastEmitTime` and `lastEmittedId`: arrivals emit on the networking queue, the delayed
-    /// emissions on main.
+    /// Guards `lastEmitTime`, `lastEmittedId` and `awaitingVerification`: arrivals emit on the
+    /// networking queue, the delayed emissions on main.
     private let lock = NSLock()
     private var lastEmitTime: Date?
     private var lastEmittedId: RPCID?
+    private var awaitingVerification = Set<RPCID>()
     private let debounceInterval: TimeInterval = 0.4
     private let nextRequestDelay: TimeInterval = 1
 
@@ -54,6 +55,20 @@ class SessionRequestsProvider {
         emit(skippingLastEmitted: false)
     }
 
+    /// Keeps a request that has just arrived from being emitted until its verify context is stored,
+    /// so the wallet never shows it without one. While it is held, no newer request is emitted either.
+    func holdUntilVerified(_ id: RPCID) {
+        lock.lock()
+        awaitingVerification.insert(id)
+        lock.unlock()
+    }
+
+    func releaseVerificationHold(_ id: RPCID) {
+        lock.lock()
+        awaitingVerification.remove(id)
+        lock.unlock()
+    }
+
     private func emit(skippingLastEmitted: Bool) {
         lock.lock()
         let now = currentDate()
@@ -64,6 +79,7 @@ class SessionRequestsProvider {
         // Debounce only emissions that send something: one that finds nothing pending must not hide
         // a request arriving right after it, which nothing would emit again.
         guard let oldestRequest = historyService.getPendingRequestsSortedByTimestamp().first,
+              !awaitingVerification.contains(oldestRequest.request.id),
               !(skippingLastEmitted && oldestRequest.request.id == lastEmittedId)
         else {
             lock.unlock()

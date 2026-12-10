@@ -8,6 +8,7 @@ extension WCSession {
         isSelfController: Bool = false,
         expiryDate: Date = Date.distantFuture,
         selfPrivateKey: AgreementPrivateKey = AgreementPrivateKey(),
+        selfPublicKey: String = AgreementPrivateKey().publicKey.hexRepresentation,
         namespaces: [String: SessionNamespace] = [:],
         sessionProperties: [String: String] = [:],
         requiredNamespaces: [String: ProposalNamespace] = [:],
@@ -15,7 +16,7 @@ extension WCSession {
         timestamp: Date = Date()
     ) -> WCSession {
             let peerKey = selfPrivateKey.publicKey.hexRepresentation
-            let selfKey = AgreementPrivateKey().publicKey.hexRepresentation
+            let selfKey = selfPublicKey
             let controllerKey = isSelfController ? selfKey : peerKey
             return WCSession(
                 topic: topic,
